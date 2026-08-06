@@ -261,8 +261,9 @@ def main():
     soft_index = {c["name"]: c["index"] for c in soft_classes}
 
     rows = []
-    for ex in all_examples:
-        row = {"split": ex["split"], "text": ex["text"]}
+    for i, ex in enumerate(all_examples):
+        # stable id: deterministic given fixed split order + snapshot
+        row = {"pulse_id": f"pulse_{i:05d}", "split": ex["split"], "text": ex["text"]}
         for c in group_classes:
             row[c["id"]] = 0
         for c in soft_classes:
@@ -287,6 +288,16 @@ def main():
         json.dump(classes, fh, ensure_ascii=False, indent=2)
     print(f"Wrote {OUTPUT_DIR}/pulses.parquet")
     print(f"Wrote {OUTPUT_DIR}/classes.json")
+
+    # Emit the held-out test split as pulses.json for honest evaluation:
+    # predict_cyner.py runs on it, honest_eval.py matches by pulse_id.
+    test_pulses = [
+        {"id": row["pulse_id"], "name": row["text"][:120]}
+        for _, row in df[df["split"] == "test"].iterrows()
+    ]
+    with open(os.path.join(OUTPUT_DIR, "test_pulses.json"), "w", encoding="utf-8") as fh:
+        json.dump(test_pulses, fh, ensure_ascii=False, indent=1)
+    print(f"Wrote {OUTPUT_DIR}/test_pulses.json  ({len(test_pulses)} held-out pulses)")
 
     # MITRE-ID mapping report (how many names resolved / ambiguous / missing)
     n_ok = sum(1 for c in group_classes + soft_classes if c["mitre_id"])
