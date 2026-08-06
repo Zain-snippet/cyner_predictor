@@ -1,0 +1,17 @@
+[
+  {
+    "id": "test-001",
+    "name": "OilRig campaign targeting Middle Eastern oil and gas",
+    "description": "The OilRig group continues to leverage spear-phishing emails with malicious Excel documents to compromise victims in the energy sector."
+  },
+  {
+    "id": "test-002",
+    "name": "EventBot banking trojan analysis",
+    "description": "EventBot is an Android banking trojan that intercepts SMS messages and overlays fake screens to steal credentials from banking apps."
+  },
+  {
+    "id": "test-003",
+    "name": "Unknown network reconnaissance",
+    "description": "A scanner probed the public IP range looking for open ports and known vulnerable services. No malware was identified."
+  }
+]

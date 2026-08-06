@@ -1,0 +1,7 @@
+{
+  "model_file": "output/model.pkl",
+  "output_file": "predictions",
+  "max_entities": 5,
+  "min_confidence": 0.5,
+  "max_length": 256
+}

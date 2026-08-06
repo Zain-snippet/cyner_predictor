@@ -1,0 +1,19 @@
+# Output / generated artifacts
+output/
+*.pkl
+*.pt
+*.bin
+*.jsonl
+*.parquet
+
+# Derived data (not code)
+classes.json
+ioc_corpus.json
+baseline_confidence.json
+
+# Python
+__pycache__/
+*.pyc
+
+# Notebook checkpoints
+.ipynb_checkpoints/
