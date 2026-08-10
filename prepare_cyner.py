@@ -9,8 +9,7 @@ training data:
   * text              = the tokens joined back into a sentence
 
 Also builds:
-  * output/classes.json    - {group: [{id, name, index, mitre_id}], software: [...]}
-  * output/ioc_corpus.json - entity id -> known IOCs per type (for suggestion)
+  * output/classes.json    - {group: [{id, name, index, mitre_id, aliases}], software: [...]}
   * output/pulses.parquet  - one row per report (for training on Colab)
 
 MITRE name->ID resolver (used at inference too, via classes.json):
@@ -44,8 +43,6 @@ ENTITY_KIND = {"B-Threat_group": "group", "B-Malware": "software"}
 NEXT_TAG = {"B-Threat_group": "I-Threat_group", "B-Malware": "I-Malware"}
 
 MIN_CLASS_SUPPORT = 5
-IOC_TYPES = ["domain", "IPv4", "FileHash-SHA256", "FileHash-MD5", "FileHash-SHA1",
-             "hostname", "URL", "CVE", "email"]
 
 # Generic threat-category words the CyNER NER pipeline over-tagged as entities.
 # These are NOT threat groups or malware names - training on them would teach the
@@ -71,6 +68,9 @@ GENERIC_LABELS = {
     "atm malware", "pos malware", "custom malware", "malicious payloads",
     "malicious code", "final payload", "new variant", "samples", "tools",
     "rat", "rats", "rat''", "banking",
+    # single-token fragments NER over-tagged as threatening (adjective /
+    # nationality noise, observed >=5x as Threat_group)
+    "advanced", "persistent", "unknown", "chinese",
 }
 
 # Words stripped from the END of a span that are generic category terms, so
@@ -83,6 +83,12 @@ TRAILING_CATEGORY_WORDS = {
 # Leading determiners / trailing punctuation to strip from raw entity spans.
 LEADING_DETERMINERS = ("the ", "a ", "an ")
 TRAILING_PUNCT = set(".,;:!?-")
+
+# Trailing generic/possession fragments that turn a real label into noise:
+#   "group's"                          (NER possessive-fragment artifact) -> "group"
+#   "advanced persistent threat APT"   (generic label + trailing acronym) -> generic
+TRAILING_POSSESSIVE = ("'s", "\u2019s")  # apostrophe-s (straight + curly)
+TRAILING_GENERIC_WORDS = {"apt", "apts", "apt group", "threat group"}
 
 # Single-token English stopwords - a lone stopword is never a malware or group
 # name (e.g. "at" was over-tagged 25x as Malware and wrongly mapped to S0110).
@@ -135,9 +141,11 @@ def entity_spans(tokens, tags):
 def clean_entity_name(name):
     """Normalize a raw NER span into a clean label.
 
-    Strips leading determiners, trailing punctuation, and one trailing generic
-    category word ("OilRig campaign" -> "OilRig"). Returns None if the result is
-    a generic category word (label noise from the upstream NER).
+    Strips determiners, trailing punctuation, a possessive ("group's" ->
+    "group"), and repeated trailing generic/apt tokens ("advanced persistent
+    threat APT" -> "advanced persistent threat" -> generic, so None). Returns
+    None if any stage lands on a generic category word (label noise from the
+    upstream NER).
     """
     n = name.strip()
     lower = n.lower()
@@ -146,16 +154,25 @@ def clean_entity_name(name):
             n = n[len(det):].strip()
             lower = n.lower()
             break
-    if n and n[-1] in TRAILING_PUNCT:
-        n = n[:-1].strip()
-        lower = n.lower()
-    if not n:
-        return None
-    # strip one trailing generic category word, e.g. "OilRig campaign" -> "OilRig"
-    words = n.split()
-    if len(words) > 1 and words[-1].lower() in TRAILING_CATEGORY_WORDS:
-        n = " ".join(words[:-1]).strip()
-        lower = n.lower()
+    while n:
+        if lower in GENERIC_LABELS or lower in TRAILING_CATEGORY_WORDS:
+            return None
+        if n[-1] in TRAILING_PUNCT:
+            n = n[:-1].strip()
+            lower = n.lower()
+            continue
+        # possessive strip applies to single tokens too: "group's"->"group"
+        if n.endswith("'s") or n.endswith("\u2019s"):
+            n = n[:-2].strip()
+            lower = n.lower()
+            continue
+        words = n.split()
+        if len(words) > 1 and (words[-1].lower() in TRAILING_CATEGORY_WORDS
+                               or words[-1].lower() in TRAILING_GENERIC_WORDS):
+            n = " ".join(words[:-1]).strip()
+            lower = n.lower()
+            continue
+        break
     if not n:
         return None
     if lower in GENERIC_LABELS or lower in TRAILING_CATEGORY_WORDS:
@@ -165,22 +182,45 @@ def clean_entity_name(name):
     return n
 
 
-def collect_labels(example):
-    """Return (text, groups_set, software_set) for one dataset example."""
+def collect_labels(example, mitre_map=None):
+    """Return (text, groups_keys, software_keys, variants).
+
+    groups_keys / software_keys hold CANONICAL keys, not raw surface names, so
+    a single report naming both "APT28" and "Fancy Bear" contributes ONE key
+    (G0007) - support is never double-counted across surface variants. This
+    collapse happens inside the per-report set, BEFORE any counting.
+
+    variants: {"group": [(key, raw_clean_name), ...], "software": [...]} used to
+    build the aliases list per class.
+    """
     tokens = example["tokens"]
     tags = example["ner_tags"]
     text = " ".join(tokens)
     groups, software = set(), set()
+    variants = {"group": [], "software": []}
     for name, kind in entity_spans(tokens, tags):
         clean = clean_entity_name(name)
         if not clean:
             continue
-        (groups if kind == "group" else software).add(clean)
-    return text, groups, software
+        key = canonical_key(clean, mitre_map or {}, kind)
+        (groups if kind == "group" else software).add(key)
+        variants[kind].append((key, clean))
+    return text, groups, software, variants
+
+
+def canonical_key(name, mitre_map, kind):
+    """Map a cleaned entity name to a canonical class key.
+
+    MITRE-resolvable names collapse to their ID (APT28/Fancy Bear/Pawn Storm/
+    STRONTIUM/Sofacy all -> "G0007"): one real-world entity, one class. Names
+    that do NOT resolve are kept as-is (never fuzzy-merged - see README).
+    """
+    mid = resolve_mitre_id(name, mitre_map, kind)
+    return mid if mid else name
 
 
 def build_mitre_map(mitre_file=MITRE_FILE):
-    """id -> {kind, aliases} for groups and software."""
+    """id -> {kind, aliases, name} for groups and software."""
     if not os.path.exists(mitre_file):
         print(f"WARN: MITRE file not found at {mitre_file}; MITRE IDs will be None")
         return {}
@@ -193,7 +233,9 @@ def build_mitre_map(mitre_file=MITRE_FILE):
             if not eid:
                 continue
             aliases = [a for a in [ent.get("name")] + (ent.get("aliases") or []) if a]
-            out[eid] = {"kind": kind, "aliases": [a.strip().lower() for a in aliases]}
+            out[eid] = {"kind": kind,
+                        "name": ent.get("name"),
+                        "aliases": [a.strip().lower() for a in aliases]}
     return out
 
 
@@ -227,38 +269,64 @@ def main():
     mitre_map = build_mitre_map()
     print(f"MITRE map: {len(mitre_map)} entities loaded")
 
-    # Aggregate entity -> count and build class index with support filtering.
-    from collections import Counter
+    # Aggregate canonical-key -> count (per-report sets, so a report naming both
+    # "APT28" and "Fancy Bear" contributes one G0007 - never double-counted),
+    # and track which raw surface names fed each key (for the aliases list).
+    from collections import Counter, defaultdict
     group_counts = Counter()
     soft_counts = Counter()
+    group_variants = defaultdict(set)
+    soft_variants = defaultdict(set)
     all_examples = []
     for split, examples in data.items():
         for ex in examples:
-            text, groups, software = collect_labels(ex)
+            text, groups, software, variants = collect_labels(ex, mitre_map)
             all_examples.append({"split": split, "text": text,
                                  "groups": groups, "software": software})
             for g in groups:
                 group_counts[g] += 1
             for s in software:
                 soft_counts[s] += 1
+            for (k, clean) in variants.get("group", ()):
+                group_variants[k].add(clean)
+            for (k, clean) in variants.get("software", ()):
+                soft_variants[k].add(clean)
 
-    def make_classes(counter, kind):
-        keep = sorted([name for name, c in counter.items() if c >= MIN_CLASS_SUPPORT])
+    def display_key(key, mitre_map):
+        """Canonical name for a class key: MITRE canonical for merged IDs
+        (stable + externally verifiable), else the key itself."""
+        if key in mitre_map:
+            return mitre_map[key]["name"] or key
+        return key
+
+    def make_classes(counter, kind, variants):
+        keep = sorted([k for k, c in counter.items() if c >= MIN_CLASS_SUPPORT])
         out = []
-        for i, name in enumerate(keep):
-            out.append({"id": f"{kind}_{i:04d}", "name": name, "index": i,
-                        "mitre_id": resolve_mitre_id(name, mitre_map, kind)})
+        for i, key in enumerate(keep):
+            name = display_key(key, mitre_map)
+            observed = sorted(v for v in variants[key] if v != name)
+            out.append({
+                "id": f"{kind}_{i:04d}",
+                "name": name,
+                "index": i,
+                "mitre_id": key if key in mitre_map else None,
+                "aliases": observed,
+            })
         return out
 
-    group_classes = make_classes(group_counts, "group")
-    soft_classes = make_classes(soft_counts, "software")
+    group_classes = make_classes(group_counts, "group", group_variants)
+    soft_classes = make_classes(soft_counts, "software", soft_variants)
     classes = {"groups": group_classes, "software": soft_classes}
+    n_merged = sum(1 for c in group_classes if len(c["aliases"]) > 0)
     print(f"Groups kept (support>={MIN_CLASS_SUPPORT}): {len(group_classes)} "
-          f"(of {len(group_counts)} unique)")
+          f"(of {len(group_counts)} unique canonical keys; "
+          f"{n_merged} merged from multiple surface names)")
     print(f"Software kept: {len(soft_classes)} (of {len(soft_counts)} unique)")
 
-    group_index = {c["name"]: c["index"] for c in group_classes}
-    soft_index = {c["name"]: c["index"] for c in soft_classes}
+    # Map canonical key (mitre id or raw name) -> class index, so the per-report
+    # canonical keys in all_examples land on the right class column.
+    group_index = {c["mitre_id"] or c["name"]: c["index"] for c in group_classes}
+    soft_index = {c["mitre_id"] or c["name"]: c["index"] for c in soft_classes}
 
     rows = []
     for i, ex in enumerate(all_examples):
@@ -304,6 +372,20 @@ def main():
     n_missing = sum(1 for c in group_classes + soft_classes if not c["mitre_id"])
     print(f"MITRE resolver: {n_ok} classes got an ID, {n_missing} -> None "
           f"(unmatched or ambiguous)")
+
+    # Fragmentation -> merge report (the fix's headline number):
+    # how many raw surface names fed each kept class, and zero-test coverage.
+    g_cols = [c for c in df.columns if c.startswith("group_")]
+    print("\nGroup class merge report (surface variants -> canonical):")
+    for c in group_classes:
+        col = f"group_{c['index']:04d}"
+        test_pos = int((df.loc[df["split"] == "test", col] == 1).sum())
+        n_surfaces = len(c["aliases"]) + 1
+        flag = "  <!! ZERO test positives>" if test_pos == 0 else ""
+        print(f"  {c['id']:11s} {c['name']:28s} mitre={str(c['mitre_id']):5s} "
+              f"surfaces={n_surfaces:2d} test_pos={test_pos}{flag}")
+        for a in c["aliases"]:
+            print(f"      alias: {a}")
 
 
 if __name__ == "__main__":

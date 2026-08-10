@@ -101,6 +101,7 @@ def topk(proba_row, columns, id_to_class, top_k, min_conf):
         out.append({"id": entity_id,
                     "name": c["name"] if c else entity_id,
                     "mitre_id": (c.get("mitre_id") if c else None),
+                    "aliases": (c.get("aliases", []) if c else []),
                     "confidence": round(p, 4)})
     out.sort(key=lambda x: -x["confidence"])
     return out[:top_k]

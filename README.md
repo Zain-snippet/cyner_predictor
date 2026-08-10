@@ -16,6 +16,12 @@ This is a **brand-new project** - it is not connected to the older
   label smoothing, weight decay, early stopping on validation loss.
 - **Labels:** derived from the report's NER tokens - `Threat_group` entities
   become group labels, `Malware` entities become software labels (per report).
+- **Canonicalization:** each surface name is mapped *before* support counting -
+  MITRE-resolvable names collapse to their ID (APT28 / Fancy Bear / Pawn Storm /
+  STRONTIUM / Sofacy all become one `G0007` class, MITRE canonical display name),
+  and non-resolvable names stay as-is (`Lazarus` stays separate from
+  `Lazarus Group`). Never fuzzy-merged: a merged class is only ever a set of names
+  that map to the *same* externally checkable MITRE ID.
 
 ## Repo
 
@@ -48,7 +54,8 @@ TODO.md            - tracking: trigger -> action
   floor + abstain (no confident guess below threshold).
 - Output includes a MITRE ID only when a name resolves to **exactly one** MITRE
   entity (exact canonical name or alias). Unmatched or ambiguous names get
-  `mitre_id: null` - never a guessed/fuzzy ID.
+  `mitre_id: null` - never a guessed/fuzzy ID. Each predicted entity also carries
+  its class's `aliases` (the surface variants merged into that class).
 - The older model's IOC-value *suggestion* retrieval (`ioc_corpus.json` /
   `suggested_iocs`) is **deliberately deferred to a future version** rather than
   faked - see TODO. v1 focuses on getting attribution right first.
