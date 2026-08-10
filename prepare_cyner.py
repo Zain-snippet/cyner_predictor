@@ -275,8 +275,8 @@ def main():
     from collections import Counter, defaultdict
     group_counts = Counter()
     soft_counts = Counter()
-    group_variants = defaultdict(set)
-    soft_variants = defaultdict(set)
+    group_variants = defaultdict(Counter)
+    soft_variants = defaultdict(Counter)
     all_examples = []
     for split, examples in data.items():
         for ex in examples:
@@ -288,9 +288,9 @@ def main():
             for s in software:
                 soft_counts[s] += 1
             for (k, clean) in variants.get("group", ()):
-                group_variants[k].add(clean)
+                group_variants[k][clean] += 1
             for (k, clean) in variants.get("software", ()):
-                soft_variants[k].add(clean)
+                soft_variants[k][clean] += 1
 
     def display_key(key, mitre_map):
         """Canonical name for a class key: MITRE canonical for merged IDs
@@ -299,18 +299,38 @@ def main():
             return mitre_map[key]["name"] or key
         return key
 
+    def dedupe_aliases(variant_counts, name):
+        """Pick one spelling per lowercase form, most-frequent wins.
+
+        Ties break toward the spelling with fewer uppercase chars, so an
+        ASCII sort never favors the ALL-CAPS variant by default; final tiebreak
+        is a plain sorted() (deterministic, pure function of observed strings).
+        """
+        by_lower = {}
+        for spell, count in variant_counts.items():
+            if spell == name:
+                continue
+            key = spell.lower()
+            by_lower.setdefault(key, []).append((count, spell))
+        chosen = []
+        for key, cands in by_lower.items():
+            best = min(cands, key=lambda cs: (-cs[0],
+                                              sum(1 for c in cs[1] if c.isupper()),
+                                              cs[1]))
+            chosen.append(best[1])
+        return sorted(chosen)
+
     def make_classes(counter, kind, variants):
         keep = sorted([k for k, c in counter.items() if c >= MIN_CLASS_SUPPORT])
         out = []
         for i, key in enumerate(keep):
             name = display_key(key, mitre_map)
-            observed = sorted(v for v in variants[key] if v != name)
             out.append({
                 "id": f"{kind}_{i:04d}",
                 "name": name,
                 "index": i,
                 "mitre_id": key if key in mitre_map else None,
-                "aliases": observed,
+                "aliases": dedupe_aliases(variants[key], name),
             })
         return out
 
