@@ -75,9 +75,12 @@ def main():
     check("no group labels leaked", not groups)
 
     print("\n[3] canonical_key unit behavior")
-    check("MITRE path returns the ID unchanged",
-          pc.canonical_key("Fancy Bear", examples_mitre_map, "group") == "G0007",
-          f"got {pc.canonical_key('Fancy Bear', examples_mitre_map, 'group')!r}")
+    if mitre_available:
+        check("MITRE path returns the ID unchanged",
+              pc.canonical_key("Fancy Bear", examples_mitre_map, "group") == "G0007",
+              f"got {pc.canonical_key('Fancy Bear', examples_mitre_map, 'group')!r}")
+    else:
+        print("  SKIP  MITRE path check (no ../mitre snapshot: test degraded)")
     check("non-MITRE path returns casefold",
           pc.canonical_key("AdWind", {}, "software") == "adwind")
     check("casefold, not just lower, for distinct-case input",

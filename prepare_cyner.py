@@ -327,14 +327,26 @@ def main():
         return best_spelling(variant_counts) or key
 
     def dedupe_aliases(variant_counts, name):
-        """Pick one spelling per casefolded form, most-frequent wins, excluding
-        the class's primary display `name` (so the winning spelling never
-        appears in its own alias list).
+        """Build the alias list for a class, dropping the display `name`.
+
+        For a MITRE-merged class (multi-name merge, e.g. G0007 from "APT28" +
+        "Fancy Bear" + ...) the surface variants fall into several DISTINCT
+        casefold groups; within each group only the best spelling survives
+        (case-dedup of genuinely different names). For a Fix-4-only, case-folded
+        class every variant shares ONE casefold form by construction (the
+        canonical key IS name.casefold()), so there are no distinct names to
+        dedupe - keep every observed spelling, so the aliases field truthfully
+        records all surface variants that merged into the class.
 
         Ties break toward the spelling with fewer uppercase chars, so an
         ASCII sort never favors the ALL-CAPS variant by default; final tiebreak
         is a plain sorted() (deterministic, pure function of observed strings).
         """
+        spellings = [s for s in variant_counts if s != name]
+        forms = {s.casefold() for s in spellings}
+        if len(forms) <= 1:
+            # pure case-variant set (Fix 4's case-fold path) - keep them all
+            return sorted(spellings)
         by_form = {}
         for spell, count in variant_counts.items():
             if spell == name:

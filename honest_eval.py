@@ -199,15 +199,18 @@ def main():
                   f"P={macro_p/n_eval:.3f} R={macro_r/n_eval:.3f} F1={macro_f/n_eval:.3f}")
 
     def pred_sets(kind, key="pulse_id"):
-        # NOTE: prediction keys are plural - "predicted_groups" /
-        # "predicted_software" (see predict_cyner.py). Using the singular
-        # "predicted_group" here silently yields empty sets and zeroes every
-        # per-class P/R/F1 while top-1/top-3 still look fine - a hidden
-        # failure mode this project exists to prevent.
+        # The prediction keys are LITERAL names written by predict_cyner.py:
+        # "predicted_groups" and "predicted_software". They are NOT derivable
+        # from a pluralization rule ("software" does not pluralize to
+        # "softwares") - deriving them from `kind` is exactly how this bug got
+        # introduced, and it silently zeroed every software metric while the
+        # group path still looked fine. If a third kind is ever added to the
+        # schema, add it as an explicit third branch here, never by a naming
+        # pattern.
+        pred_key = "predicted_groups" if kind == "group" else "predicted_software"
         out = {}
         for p in preds:
-            out[str(p.get(key))] = set(e["name"]
-                                       for e in (p.get(f"predicted_{kind}s") or []))
+            out[str(p.get(key))] = set(e["name"] for e in (p.get(pred_key) or []))
         return out
 
     g_pred_sets = pred_sets("group")
