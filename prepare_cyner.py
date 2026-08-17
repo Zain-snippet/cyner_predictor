@@ -18,6 +18,13 @@ MITRE name->ID resolver (used at inference too, via classes.json):
   name or alias. Zero matches -> None. Multiple different matches -> None.
   (ambiguity is the same uncertainty as absence - fail closed.)
 
+Canonical keys:
+  Keys are case-folded (Unicode .casefold()). MITRE-resolved names use their
+  MITRE id as the key (already a canonical token); names that do not resolve
+  are case-folded to their lowercase form BEFORE support counting, so surface
+  spellings differing only by case (AdWind / adwind / Adwind) collapse to one
+  key. Case folding normalizes the SAME string - it is never fuzzy matching.
+
 Usage:
   python prepare_cyner.py                # local, reads ../mitre for the resolver
 """
@@ -213,10 +220,12 @@ def canonical_key(name, mitre_map, kind):
 
     MITRE-resolvable names collapse to their ID (APT28/Fancy Bear/Pawn Storm/
     STRONTIUM/Sofacy all -> "G0007"): one real-world entity, one class. Names
-    that do NOT resolve are kept as-is (never fuzzy-merged - see README).
+    that do NOT resolve are case-folded (Unicode .casefold() - a normalization
+    of the SAME string, never fuzzy merging of different names) before support
+    counting, so "AdWind"/"adwind"/"Adwind" collapse to one key.
     """
     mid = resolve_mitre_id(name, mitre_map, kind)
-    return mid if mid else name
+    return mid if mid else name.casefold()
 
 
 def build_mitre_map(mitre_file=MITRE_FILE):
@@ -292,39 +301,57 @@ def main():
             for (k, clean) in variants.get("software", ()):
                 soft_variants[k][clean] += 1
 
-    def display_key(key, mitre_map):
-        """Canonical name for a class key: MITRE canonical for merged IDs
-        (stable + externally verifiable), else the key itself."""
+    def best_spelling(variant_counts):
+        """Pick the display spelling of a merged class's surface variants.
+
+        Most-frequent observed spelling wins; ties break toward the spelling
+        with fewer uppercase chars (so an ASCII sort never favors an ALL-CAPS
+        variant); final tiebreak is a plain sorted() string compare -
+        deterministic, a pure function of the observed spellings.
+        """
+        items = list(variant_counts.items()) if isinstance(variant_counts, dict) \
+            else list(variant_counts)
+        if not items:
+            return None
+        return min(items, key=lambda sc: (-sc[1],
+                                          sum(1 for c in sc[0] if c.isupper()),
+                                          sc[0]))[0]
+
+    def display_key(key, mitre_map, variant_counts):
+        """Canonical display name for a class key: MITRE canonical for merged
+        IDs (stable + externally verifiable); for non-MITRE classes the
+        most-frequent observed spelling (the key itself is a case-folded form,
+        not presentable)."""
         if key in mitre_map:
             return mitre_map[key]["name"] or key
-        return key
+        return best_spelling(variant_counts) or key
 
     def dedupe_aliases(variant_counts, name):
-        """Pick one spelling per lowercase form, most-frequent wins.
+        """Pick one spelling per casefolded form, most-frequent wins, excluding
+        the class's primary display `name` (so the winning spelling never
+        appears in its own alias list).
 
         Ties break toward the spelling with fewer uppercase chars, so an
         ASCII sort never favors the ALL-CAPS variant by default; final tiebreak
         is a plain sorted() (deterministic, pure function of observed strings).
         """
-        by_lower = {}
+        by_form = {}
         for spell, count in variant_counts.items():
             if spell == name:
                 continue
-            key = spell.lower()
-            by_lower.setdefault(key, []).append((count, spell))
+            by_form.setdefault(spell.casefold(), []).append((spell, count))
         chosen = []
-        for key, cands in by_lower.items():
-            best = min(cands, key=lambda cs: (-cs[0],
-                                              sum(1 for c in cs[1] if c.isupper()),
-                                              cs[1]))
-            chosen.append(best[1])
+        for form, cands in by_form.items():
+            best = best_spelling(cands)
+            if best:
+                chosen.append(best)
         return sorted(chosen)
 
     def make_classes(counter, kind, variants):
         keep = sorted([k for k, c in counter.items() if c >= MIN_CLASS_SUPPORT])
         out = []
         for i, key in enumerate(keep):
-            name = display_key(key, mitre_map)
+            name = display_key(key, mitre_map, variants[key])
             out.append({
                 "id": f"{kind}_{i:04d}",
                 "name": name,
@@ -343,10 +370,13 @@ def main():
           f"{n_merged} merged from multiple surface names)")
     print(f"Software kept: {len(soft_classes)} (of {len(soft_counts)} unique)")
 
-    # Map canonical key (mitre id or raw name) -> class index, so the per-report
-    # canonical keys in all_examples land on the right class column.
-    group_index = {c["mitre_id"] or c["name"]: c["index"] for c in group_classes}
-    soft_index = {c["mitre_id"] or c["name"]: c["index"] for c in soft_classes}
+    # Map canonical key (mitre id or casefolded raw name) -> class index, so
+    # the per-report canonical keys in all_examples land on the right class
+    # column. For non-MITRE classes the canonical key is the casefolded form of
+    # the display name (every surface variant feeding the class casefolds to
+    # it), so derive it via .casefold() - never a fuzzy match.
+    group_index = {c["mitre_id"] or c["name"].casefold(): c["index"] for c in group_classes}
+    soft_index = {c["mitre_id"] or c["name"].casefold(): c["index"] for c in soft_classes}
 
     rows = []
     for i, ex in enumerate(all_examples):

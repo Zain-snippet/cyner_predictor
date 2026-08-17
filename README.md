@@ -19,9 +19,11 @@ This is a **brand-new project** - it is not connected to the older
 - **Canonicalization:** each surface name is mapped *before* support counting -
   MITRE-resolvable names collapse to their ID (APT28 / Fancy Bear / Pawn Storm /
   STRONTIUM / Sofacy all become one `G0007` class, MITRE canonical display name),
-  and non-resolvable names stay as-is (`Lazarus` stays separate from
-  `Lazarus Group`). Never fuzzy-merged: a merged class is only ever a set of names
-  that map to the *same* externally checkable MITRE ID.
+  and non-resolvable names are case-folded (never fuzzy-merged) so casing-only
+  variants collapse too - `"AdWind"` / `"Adwind"` / `"adwind"` are one class,
+  while `Lazarus` vs `Lazarus Group` still do not merge (they differ by more
+  than case). A merged class is only ever a set of names that map to the *same*
+  externally checkable MITRE ID, or spellings of the same case-folded string.
 
 ## Repo
 

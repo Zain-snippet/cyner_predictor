@@ -199,9 +199,15 @@ def main():
                   f"P={macro_p/n_eval:.3f} R={macro_r/n_eval:.3f} F1={macro_f/n_eval:.3f}")
 
     def pred_sets(kind, key="pulse_id"):
+        # NOTE: prediction keys are plural - "predicted_groups" /
+        # "predicted_software" (see predict_cyner.py). Using the singular
+        # "predicted_group" here silently yields empty sets and zeroes every
+        # per-class P/R/F1 while top-1/top-3 still look fine - a hidden
+        # failure mode this project exists to prevent.
         out = {}
         for p in preds:
-            out[str(p.get(key))] = set(e["name"] for e in (p.get(f"predicted_{kind}") or []))
+            out[str(p.get(key))] = set(e["name"]
+                                       for e in (p.get(f"predicted_{kind}s") or []))
         return out
 
     g_pred_sets = pred_sets("group")
