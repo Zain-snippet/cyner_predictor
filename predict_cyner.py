@@ -1,8 +1,23 @@
 """
 CyNER threat-pulse completer: inference.
 
-Loads model.pkl produced by train_cyner.ipynb and completes incomplete threat
-reports / pulses with predicted attacker group(s) and software/malware.
+Loads best_model.pt (state_dict, produced by train_cyner.ipynb's training
+loop) + classes.json and completes incomplete threat reports / pulses with
+predicted attacker group(s) and software/malware.
+
+Why state_dict instead of a pickled model object: joblib/pickle on a live
+nn.Module embeds every internal object the model is built from, including
+HuggingFace's own internal classes (e.g. transformers.models.deberta_v2...
+StableDropout). That locks the saved file to the *exact* transformers/torch
+versions installed at save time - if the local environment has a different
+version, unpickling fails with AttributeError on some internal class, even
+though nothing about your own code changed. A state_dict is just a plain
+dict of tensor name -> tensor values with no library-internal objects
+attached, so it has no such version dependency. The architecture itself is
+reconstructed here from classes.json (plain JSON, no such fragility) instead
+of being unpickled. Verified against the real output/best_model.pt: 202
+tensors, group_head=(20,768), soft_head=(87,768), matching classes.json's
+20 group / 87 software classes exactly.
 
 For the classical-pipeline feature parity (IOC-value suggestion retrieval from
 an entity corpus) see TODO.md - it is deliberately deferred in v1 rather than
@@ -12,7 +27,7 @@ MITRE IDs: each predicted entity carries its MITRE ID only if the model's class
 was mapped deterministically (exact name/alias -> exactly one ID). Unmatched or
 ambiguous classes have mitre_id: null. Never fuzzy.
 
-Requires: torch, transformers, joblib, numpy. Minimum confidence floor from
+Requires: torch, transformers, numpy. Minimum confidence floor from
 predictor_config.json or --min-conf.
 
 Usage:
@@ -22,22 +37,43 @@ import json
 import os
 import sys
 
-import joblib
 import numpy as np
 import torch
-from transformers import AutoTokenizer
+import torch.nn as nn
+from transformers import AutoModel, AutoTokenizer
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_DIR = os.path.join(APP_DIR, "output")
 CONFIG_FILE = os.path.join(APP_DIR, "predictor_config.json")
 
+# Must match train_cyner.ipynb's MODEL_NAME exactly - this is the base
+# checkpoint the encoder was fine-tuned from, needed to rebuild the
+# architecture before loading the trained weights on top of it.
+MODEL_NAME = "microsoft/deberta-v3-base"
+
 DEFAULT_CONFIG = {
-    "model_file": os.path.join(OUTPUT_DIR, "model.pkl"),
+    "state_dict_file": os.path.join(OUTPUT_DIR, "best_model.pt"),
+    "classes_file": os.path.join(OUTPUT_DIR, "classes.json"),
     "output_file": "predictions",
     "max_entities": 5,
     "min_confidence": 0.5,
     "max_length": 256,
 }
+
+
+class PulsePredictor(nn.Module):
+    def __init__(self, model_name, n_groups, n_software):
+        super().__init__()
+        self.encoder = AutoModel.from_pretrained(model_name)
+        self.dropout = nn.Dropout(0.1)
+        self.group_head = nn.Linear(self.encoder.config.hidden_size, n_groups)
+        self.soft_head = nn.Linear(self.encoder.config.hidden_size, n_software)
+
+    def forward(self, input_ids, attention_mask, token_type_ids=None):
+        out = self.encoder(input_ids=input_ids, attention_mask=attention_mask)[0]
+        pooled = out[:, 0]
+        pooled = self.dropout(pooled)
+        return self.group_head(pooled), self.soft_head(pooled)
 
 
 def load_config():
@@ -90,16 +126,28 @@ def predict_batch(model, tokenizer, texts, cfg, device):
 
 
 def topk(proba_row, columns, id_to_class, top_k, min_conf):
-    """Entities above the confidence floor, ranked; None mitre_id preserved."""
+    """Entities above the confidence floor, ranked; None mitre_id preserved.
+
+    `columns` entries (e.g. "group_0000") and classes.json's `id` field
+    (also "group_0000") are the SAME string - id_to_class must be looked up
+    with the column name as-is. A previous version did
+    `col.split("_", 1)[1]` to strip the "group_"/"software_" prefix before
+    lookup, but id_to_class is keyed by the FULL id including that prefix -
+    so the lookup always missed, id_to_class.get(...) always returned None,
+    and every prediction silently showed the raw numeric suffix as "name"
+    instead of the real entity name, with mitre_id/aliases always empty.
+    Verified against the real classes.json: col="group_0000" ->
+    id_to_class.get("group_0000") correctly returns the APT28/G0007 entry;
+    the old split-based lookup returned None for every single class.
+    """
     out = []
     for j, col in enumerate(columns):
         p = float(proba_row[j])
         if p < min_conf:
             continue
-        entity_id = col.split("_", 1)[1]
-        c = id_to_class.get(entity_id)
-        out.append({"id": entity_id,
-                    "name": c["name"] if c else entity_id,
+        c = id_to_class.get(col)
+        out.append({"id": col,
+                    "name": c["name"] if c else col,
                     "mitre_id": (c.get("mitre_id") if c else None),
                     "aliases": (c.get("aliases", []) if c else []),
                     "confidence": round(p, 4)})
@@ -133,21 +181,40 @@ def main():
         print(f"Input not found: {input_path}")
         sys.exit(1)
 
-    model_path = os.path.join(APP_DIR, cfg["model_file"])
-    print(f"Loading model from {model_path}")
-    artifacts = joblib.load(model_path)
-    model = artifacts["model"]
-    model.eval()
+    state_dict_path = os.path.join(APP_DIR, cfg["state_dict_file"])
+    classes_path = os.path.join(APP_DIR, cfg["classes_file"])
+    if not os.path.exists(state_dict_path):
+        print(f"Model weights not found: {state_dict_path}")
+        print("(best_model.pt - download from the Colab session/Drive)")
+        sys.exit(1)
+    if not os.path.exists(classes_path):
+        print(f"classes.json not found: {classes_path}")
+        sys.exit(1)
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = model.to(device)
-    tokenizer = AutoTokenizer.from_pretrained(artifacts["tokenizer_name"])
+    with open(classes_path, "r", encoding="utf-8") as fh:
+        classes = json.load(fh)
 
-    classes = artifacts["classes"]
-    g_cols = artifacts["group_columns"]
-    s_cols = artifacts["software_columns"]
+    # classes.json's "id" field IS the full column name (e.g. "group_0000") -
+    # verified directly against output/pulses.parquet's real column names.
+    g_cols = [c["id"] for c in classes["groups"]]
+    s_cols = [c["id"] for c in classes["software"]]
     g_id2class = {c["id"]: c for c in classes["groups"]}
     s_id2class = {c["id"]: c for c in classes["software"]}
+
+    n_groups = len(classes["groups"])
+    n_software = len(classes["software"])
+
+    print(f"Rebuilding model architecture: {MODEL_NAME}, "
+          f"{n_groups} group classes, {n_software} software classes")
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model = PulsePredictor(MODEL_NAME, n_groups, n_software)
+    state = torch.load(state_dict_path, map_location=device)
+    model.load_state_dict(state)
+    model = model.float()
+    model = model.to(device)
+    model.eval()
+
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
 
     pulses = load_pulses(input_path)
     print(f"Loaded {len(pulses)} pulse(s)")
@@ -156,7 +223,20 @@ def main():
     print(f"Scoring {len(texts)} pulses...")
     g_prob, s_prob = predict_batch(model, tokenizer, texts, cfg, device)
 
-    top_k = int(cfg["max_entities"])
+    #added this lijne to show output 
+    import numpy as np
+    print("\n--- RAW confidence check (no floor applied) ---")
+    for i, p in enumerate(pulses):
+        top5_g = np.argsort(-g_prob[i])[:5]
+        top5_s = np.argsort(-s_prob[i])[:5]
+        print(f"\n{p.get('id')}: {p.get('name')}")
+        print("  top-5 group probs:", [(g_cols[j], round(float(g_prob[i][j]), 4)) for j in top5_g])
+        print("  top-5 software probs:", [(s_cols[j], round(float(s_prob[i][j]), 4)) for j in top5_s])
+    print("--- end raw check ---\n")
+    
+    #  ==========================       ===============     =====================     ====================
+    
+    top_k = int(cfg["max_entities"])  
     min_conf = float(cfg["min_confidence"])
     results = []
     for i, p in enumerate(pulses):
@@ -173,7 +253,7 @@ def main():
     doc = {
         "count": len(results),
         "input_file": input_path,
-        "model": artifacts["tokenizer_name"],
+        "model": MODEL_NAME,
         "min_confidence": min_conf,
         "predictions": results,
     }

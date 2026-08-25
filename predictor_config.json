@@ -1,5 +1,6 @@
 {
-  "model_file": "output/model.pkl",
+  "state_dict_file": "output/best_model.pt",
+  "classes_file": "output/classes.json",
   "output_file": "predictions",
   "max_entities": 5,
   "min_confidence": 0.5,
